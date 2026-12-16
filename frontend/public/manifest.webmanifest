@@ -1,0 +1,19 @@
+{
+  "name": "CREDX Personal Khata",
+  "short_name": "CREDX",
+  "description": "Private Khata and money management for the owner.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f8fafc",
+  "theme_color": "#172b4d",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
