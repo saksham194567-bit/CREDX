@@ -376,31 +376,54 @@ def test_http_owner_to_customer_cash_journey(db, monkeypatch):
             shop = client.post("/api/shops", headers=headers, json={"name":"Journey Shop", "upi_id":"journey@upi"})
             assert shop.status_code == 200
             shop_data = shop.json()
+            settings = client.patch(f"/api/shops/{shop_data['id']}", headers=headers,
+                json={"tax_bps":1800, "discount_bps":1000})
+            assert settings.status_code == 200
+            category = client.post(f"/api/shops/{shop_data['id']}/categories", headers=headers,
+                json={"name":"Pantry"})
+            assert category.status_code == 200
             product = client.post(f"/api/shops/{shop_data['id']}/products", headers=headers, json={
-                "name":"Flour", "varieties":[{"label":"1 kg","unit":"bag","price_paise":7200,"stock_quantity":4}]})
+                "name":"Flour", "category_id":category.json()["id"],
+                "varieties":[{"label":"1 kg","unit":"bag","price_paise":7200,"stock_quantity":4}]})
             assert product.status_code == 200
+            added_variety = client.post(f"/api/shops/{shop_data['id']}/products/{product.json()['id']}/varieties",
+                headers=headers, json={"label":"2 kg","unit":"bag","price_paise":14000,"stock_quantity":2})
+            assert added_variety.status_code == 200
             catalog = client.get(f"/api/public/shops/{shop_data['public_token']}")
             assert catalog.status_code == 200
+            assert len(catalog.json()["products"][0]["varieties"]) == 2
             variety = catalog.json()["products"][0]["varieties"][0]
             bill = client.post(f"/api/public/shops/{shop_data['public_token']}/bills", headers={"Origin":main.origin}, json={
                 "idempotency_key":"http-journey-bill-001", "customer_name":"Neha", "customer_phone":"9876543210",
                 "items":[{"product_id":product.json()["id"],"variety_id":variety["id"],"quantity":2,"price_paise":1}]})
             assert bill.status_code == 200
-            assert bill.json()["total_paise"] == 14400
+            assert bill.json()["subtotal_paise"] == 14400
+            assert bill.json()["discount_paise"] == 1440
+            assert bill.json()["tax_paise"] == 2333
+            assert bill.json()["total_paise"] == 15293
             owner_bills = client.get(f"/api/shops/{shop_data['id']}/bills")
             bill_record = next(item for item in owner_bills.json() if item["bill_id"] == bill.json()["bill_id"])
             approval = client.post(f"/api/shops/{shop_data['id']}/bills/{bill_record['id']}/decision", headers=headers, json={"decision":"approve"})
             assert approval.status_code == 200
             payment = client.post(f"/api/public/bills/{bill.json()['bill_id']}/payments", headers={"Origin":main.origin}, json={
-                "method":"CASH","cash_received_paise":15000,"idempotency_key":"http-journey-cash-001"})
+                "method":"CASH","cash_received_paise":16000,"idempotency_key":"http-journey-cash-001"})
             assert payment.status_code == 200
-            assert payment.json()["change_paise"] == 600
+            assert payment.json()["change_paise"] == 707
             verify = client.post(f"/api/shops/{shop_data['id']}/payments/{payment.json()['id']}/decision", headers=headers, json={"decision":"confirm_cash"})
             assert verify.status_code == 200 and verify.json()["status"] == "PAID"
             status = client.get(f"/api/public/bills/{bill.json()['bill_id']}")
             assert status.json()["remaining_paise"] == 0
             analytics = client.get(f"/api/shops/{shop_data['id']}/analytics")
             assert analytics.status_code == 200
-            assert analytics.json()["sales_paise"] == 14400
+            assert analytics.json()["sales_paise"] == 15293
+            breakdown = client.get(f"/api/shops/{shop_data['id']}/analytics/breakdown")
+            assert breakdown.status_code == 200
+            assert breakdown.json()["categories"][0]["name"] == "Pantry"
+            assert breakdown.json()["discount_paise"] == 1440
+            removed = client.post(f"/api/shops/{shop_data['id']}/products/{product.json()['id']}/varieties/{variety['id']}/archive",
+                headers=headers)
+            assert removed.status_code == 200
+            assert len(client.get(f"/api/public/shops/{shop_data['public_token']}").json()["products"][0]["varieties"]) == 1
+            assert client.get(f"/api/public/bills/{bill.json()['bill_id']}").json()["items"][0]["unit_price_paise"] == 7200
     finally:
         main.app.dependency_overrides.pop(main.get_db, None)

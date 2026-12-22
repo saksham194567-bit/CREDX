@@ -2,6 +2,7 @@ import csv
 import hashlib
 import hmac
 import io
+import json
 import os
 import re
 import secrets
@@ -16,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -79,6 +80,15 @@ async def browser_security(request: Request, call_next):
     return response
 
 secret = os.getenv("SESSION_SECRET", "")
+if os.getenv("ENVIRONMENT", "").strip().lower() == "production":
+    if len(secret) < 32:
+        raise RuntimeError("Production requires a random SESSION_SECRET of at least 32 characters.")
+    if os.getenv("COOKIE_SECURE", "false").lower() != "true":
+        raise RuntimeError("Production requires COOKIE_SECURE=true.")
+    if os.getenv("COOKIE_SAMESITE", "").lower() not in {"none", "lax"}:
+        raise RuntimeError("Production requires COOKIE_SAMESITE=none or lax.")
+    if not os.getenv("FRONTEND_ORIGIN", "").startswith("https://"):
+        raise RuntimeError("Production requires an HTTPS FRONTEND_ORIGIN.")
 serializer = URLSafeTimedSerializer(secret or "local-development-secret-change-this")
 IDENTITY_COOKIE = "credx_identity"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
@@ -311,7 +321,8 @@ def set_account_active(user_id: int, payload: dict, request: Request, db: Sessio
 def shop_payload(shop: Shop):
     return {"id": shop.id, "name": shop.name, "public_token": shop.public_token,
         "address": shop.address, "logo_url": shop.logo_url, "is_active": shop.is_active,
-        "qr_enabled": shop.qr_enabled, "upi_id": shop.upi_id}
+        "qr_enabled": shop.qr_enabled, "upi_id": shop.upi_id,
+        "tax_bps": shop.tax_bps, "discount_bps": shop.discount_bps}
 
 
 def owned_shop(db: Session, user: UserAccount, shop_id: int) -> Shop:
@@ -369,6 +380,14 @@ def update_shop(shop_id: int, payload: dict, request: Request, db: Session = Dep
         if upi_id and (len(upi_id) > 120 or re.fullmatch(r"[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}", upi_id) is None):
             raise HTTPException(422, "Enter a valid UPI ID or clear the field.")
         shop.upi_id = upi_id or None
+    for field, maximum in (("tax_bps", 10000), ("discount_bps", 9999)):
+        if field in payload:
+            value = payload[field]
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise HTTPException(422, f"{field} must be a valid percentage in basis points.")
+            setattr(shop, field, value)
+    if payload.get("remove_logo") is True:
+        shop.logo_url = None
     audit_shop_action(db, user, "updated", "shop", shop.id, "shop or QR settings changed")
     db.commit(); db.refresh(shop)
     return shop_payload(shop)
@@ -401,9 +420,10 @@ def list_shop_products(shop_id: int, request: Request, db: Session = Depends(get
     products = db.scalars(select(Product).where(Product.shop_id == shop_id).order_by(Product.name)).all()
     result = []
     for product in products:
-        varieties = db.scalars(select(ProductVariety).where(ProductVariety.product_id == product.id).order_by(ProductVariety.id)).all()
+        varieties = db.scalars(select(ProductVariety).where(ProductVariety.product_id == product.id,
+            ProductVariety.is_archived.is_(False)).order_by(ProductVariety.id)).all()
         result.append({"id": product.id, "name": product.name, "category_id": product.category_id,
-            "description": product.description, "is_available": product.is_available,
+            "description": product.description, "image_url": product.image_url, "is_available": product.is_available,
             "varieties": [{"id": v.id, "label": v.label, "unit": v.unit, "price_paise": v.price_paise,
                 "stock_quantity": v.stock_quantity, "is_available": v.is_available} for v in varieties]})
     return result
@@ -439,6 +459,16 @@ def update_shop_product(shop_id: int, product_id: int, payload: dict, request: R
         name = " ".join(str(payload["name"]).split())
         if not name or len(name) > 120: raise HTTPException(422, "Enter a product name up to 120 characters.")
         product.name = name
+    if "description" in payload:
+        description = str(payload["description"] or "").strip()
+        if len(description) > 500: raise HTTPException(422, "Description must be at most 500 characters.")
+        product.description = description or None
+    if "category_id" in payload:
+        category_id = payload["category_id"]
+        if category_id is not None and (type(category_id) is not int or not db.scalar(select(ProductCategory.id).where(
+            ProductCategory.id == category_id, ProductCategory.shop_id == shop_id, ProductCategory.is_active.is_(True)))):
+            raise HTTPException(422, "Choose a category from this shop.")
+        product.category_id = category_id
     if "image_url" in payload:
         image_url = str(payload["image_url"]).strip()
         if image_url and (not image_url.startswith("/media/product-images/") or len(image_url) > 500): raise HTTPException(422, "Choose an image uploaded to this shop.")
@@ -506,12 +536,50 @@ async def upload_shop_logo(shop_id: int, request: Request, db: Session = Depends
     return {"logo_url": shop.logo_url}
 
 
+@app.post("/api/shops/{shop_id}/products/{product_id}/varieties")
+def add_product_variety(shop_id: int, product_id: int, payload: dict, request: Request, db: Session = Depends(get_db)):
+    check_identity_request(request); user = identity_user(request, db); owned_shop(db, user, shop_id)
+    if not db.scalar(select(Product.id).where(Product.id == product_id, Product.shop_id == shop_id)):
+        raise HTTPException(404, "Product not found.")
+    label = " ".join(str(payload.get("label", "")).split())
+    unit = " ".join(str(payload.get("unit", "")).split())
+    price, stock = payload.get("price_paise"), payload.get("stock_quantity")
+    if not label or len(label) > 80 or not unit or len(unit) > 24 or type(price) is not int or not 0 < price <= 100_000_000:
+        raise HTTPException(422, "Enter a label, unit and valid price.")
+    if stock is not None and (type(stock) is not int or not 0 <= stock <= 2_000_000_000):
+        raise HTTPException(422, "Stock must be a non-negative whole number.")
+    active = db.scalars(select(ProductVariety).where(ProductVariety.product_id == product_id,
+        ProductVariety.is_archived.is_(False))).all()
+    if len(active) >= 30: raise HTTPException(409, "A product can have up to 30 varieties.")
+    if any(v.label.casefold() == label.casefold() for v in active):
+        raise HTTPException(409, "This variety already exists.")
+    variety = ProductVariety(product_id=product_id, public_id=secrets.token_urlsafe(12),
+        label=label, unit=unit, price_paise=price, stock_quantity=stock)
+    db.add(variety); db.flush()
+    audit_shop_action(db, user, "created", "product_variety", variety.id, "variety added")
+    db.commit()
+    return {"id": variety.id}
+
+
+@app.post("/api/shops/{shop_id}/products/{product_id}/varieties/{variety_id}/archive")
+def archive_product_variety(shop_id: int, product_id: int, variety_id: int, request: Request, db: Session = Depends(get_db)):
+    check_identity_request(request); user = identity_user(request, db); owned_shop(db, user, shop_id)
+    variety = db.scalar(select(ProductVariety).join(Product, Product.id == ProductVariety.product_id).where(
+        Product.shop_id == shop_id, Product.id == product_id, ProductVariety.id == variety_id))
+    if not variety: raise HTTPException(404, "Product variety not found.")
+    variety.is_archived = True
+    variety.is_available = False
+    audit_shop_action(db, user, "archived", "product_variety", variety.id, "variety removed from catalog")
+    db.commit()
+    return {"id": variety.id, "is_archived": True}
+
+
 @app.patch("/api/shops/{shop_id}/products/{product_id}/varieties/{variety_id}")
 def update_product_variety(shop_id: int, product_id: int, variety_id: int, payload: dict, request: Request, db: Session = Depends(get_db)):
     check_identity_request(request); user = identity_user(request, db); owned_shop(db, user, shop_id)
     variety = db.scalar(select(ProductVariety).join(Product, Product.id == ProductVariety.product_id).where(
         Product.shop_id == shop_id, Product.id == product_id, ProductVariety.id == variety_id))
-    if not variety: raise HTTPException(404, "Product variety not found.")
+    if not variety or variety.is_archived: raise HTTPException(404, "Product variety not found.")
     if "price_paise" in payload:
         value = payload["price_paise"]
         if type(value) is not int or not 0 < value <= 100_000_000: raise HTTPException(422, "Enter a valid price in paise.")
@@ -565,13 +633,30 @@ def public_shop(shop_token: str, db: Session = Depends(get_db)):
     products = db.scalars(select(Product).where(Product.shop_id == shop.id, Product.is_available.is_(True)).order_by(Product.name)).all()
     catalog = []
     for product in products:
-        varieties = db.scalars(select(ProductVariety).where(ProductVariety.product_id == product.id, ProductVariety.is_available.is_(True))).all()
+        varieties = db.scalars(select(ProductVariety).where(ProductVariety.product_id == product.id,
+            ProductVariety.is_available.is_(True), ProductVariety.is_archived.is_(False))).all()
         if varieties:
             catalog.append({"id": product.id, "name": product.name, "category_id": product.category_id,
                 "description": product.description, "image_url": product.image_url, "varieties": [{"id": v.id, "label": v.label,
                 "unit": v.unit, "price_paise": v.price_paise} for v in varieties]})
-    return {"shop": {"name": shop.name, "address": shop.address, "logo_url": shop.logo_url},
+    return {"shop": {"name": shop.name, "address": shop.address, "logo_url": shop.logo_url,
+        "tax_bps": shop.tax_bps, "discount_bps": shop.discount_bps},
         "categories": [{"id": c.id, "name": c.name} for c in categories], "products": catalog}
+
+
+def bill_adjustments(subtotal: int, shop: Shop):
+    # Round each adjustment to the nearest paisa, with halves rounded up.
+    discount = min(max(0, subtotal - 1), (subtotal * shop.discount_bps + 5000) // 10000)
+    tax = ((subtotal - discount) * shop.tax_bps + 5000) // 10000
+    total = subtotal - discount + tax
+    if total > 2_000_000_000: raise HTTPException(422, "Bill total exceeds the supported limit.")
+    return {"discount_bps": shop.discount_bps, "tax_bps": shop.tax_bps,
+        "discount_paise": discount, "tax_paise": tax, "total_paise": total}
+
+
+def item_category_name(db: Session, product: Product):
+    category = db.get(ProductCategory, product.category_id) if product.category_id else None
+    return category.name if category else None
 
 
 def bill_public_dict(db: Session, bill: Bill):
@@ -588,6 +673,8 @@ def bill_public_dict(db: Session, bill: Bill):
         payment_out["upi_url"] = upi_intent(shop, bill, payment.amount_paise)
     return {"bill_id": bill.public_id, "status": bill.status, "revision": bill.revision,
         "subtotal_paise": bill.subtotal_paise, "total_paise": bill.total_paise,
+        "discount_bps": bill.discount_bps, "tax_bps": bill.tax_bps,
+        "discount_paise": bill.discount_paise, "tax_paise": bill.tax_paise,
         "remaining_paise": max(0, bill.total_paise - covered), "decision_note": bill.decision_note, "payment": payment_out,
         "items": [{"product_name": i.product_name,
         "variety_label": i.variety_label, "unit": i.unit, "quantity": i.quantity,
@@ -604,14 +691,17 @@ def submit_public_bill(shop_token: str, payload: dict, db: Session = Depends(get
     if duplicate: return bill_public_dict(db, duplicate)
     lines = payload.get("items")
     if not isinstance(lines, list) or not 1 <= len(lines) <= 100: raise HTTPException(422, "Choose between 1 and 100 bill items.")
-    bill_lines = []; subtotal = 0
+    bill_lines = []; subtotal = 0; seen = set()
     for row in lines:
+        if not isinstance(row, dict): raise HTTPException(422, "Choose valid bill items.")
         variety_id, quantity = row.get("variety_id"), row.get("quantity")
         if type(variety_id) is not int or type(quantity) is not int or not 1 <= quantity <= 10000:
             raise HTTPException(422, "Each item needs a valid variety and quantity.")
+        if variety_id in seen: raise HTTPException(422, "Each variety may appear only once.")
+        seen.add(variety_id)
         found = db.execute(select(Product, ProductVariety).join(ProductVariety, ProductVariety.product_id == Product.id).where(
             Product.id == row.get("product_id"), Product.shop_id == shop.id, Product.is_available.is_(True),
-            ProductVariety.id == variety_id, ProductVariety.is_available.is_(True))).first()
+            ProductVariety.id == variety_id, ProductVariety.is_available.is_(True), ProductVariety.is_archived.is_(False))).first()
         if not found: raise HTTPException(422, "A selected product or variety is unavailable.")
         product, variety = found
         if variety.stock_quantity is not None and quantity > variety.stock_quantity:
@@ -627,11 +717,11 @@ def submit_public_bill(shop_token: str, payload: dict, db: Session = Depends(get
     bill = Bill(shop_id=shop.id, public_id=secrets.token_urlsafe(32), idempotency_key=key,
         customer_name=" ".join(str(payload.get("customer_name", "")).split())[:120] or None,
         customer_phone=customer_phone or None,
-        subtotal_paise=subtotal, total_paise=subtotal)
+        subtotal_paise=subtotal, **bill_adjustments(subtotal, shop))
     db.add(bill); db.flush()
     for product, variety, quantity, line_total in bill_lines:
         db.add(BillItem(bill_id=bill.id, product_id=product.id, variety_id=variety.id,
-            product_name=product.name, variety_label=variety.label, unit=variety.unit,
+            product_name=product.name, category_name=item_category_name(db, product), variety_label=variety.label, unit=variety.unit,
             quantity=quantity, unit_price_paise=variety.price_paise, line_total_paise=line_total))
     add_shop_notification(db, shop.id, "qr_bill", "New QR bill for approval", f"Bill {bill.public_id[:10]} · ₹{subtotal / 100:.2f}")
     db.commit(); db.refresh(bill)
@@ -655,14 +745,17 @@ def resubmit_modified_bill(bill_public_id: str, payload: dict, db: Session = Dep
     if bill.status != "MODIFICATION_REQUESTED": raise HTTPException(409, "This bill is not open for customer changes.")
     lines = payload.get("items")
     if not isinstance(lines, list) or not 1 <= len(lines) <= 100: raise HTTPException(422, "Choose between 1 and 100 bill items.")
-    verified = []; subtotal = 0
+    verified = []; subtotal = 0; seen = set()
     for row in lines:
+        if not isinstance(row, dict): raise HTTPException(422, "Choose valid bill items.")
         product_id, variety_id, quantity = row.get("product_id"), row.get("variety_id"), row.get("quantity")
         if type(product_id) is not int or type(variety_id) is not int or type(quantity) is not int or not 1 <= quantity <= 10000:
             raise HTTPException(422, "Each item needs a valid product, variety, and quantity.")
+        if variety_id in seen: raise HTTPException(422, "Each variety may appear only once.")
+        seen.add(variety_id)
         found = db.execute(select(Product, ProductVariety).join(ProductVariety, ProductVariety.product_id == Product.id).where(
             Product.id == product_id, Product.shop_id == bill.shop_id, Product.is_available.is_(True),
-            ProductVariety.id == variety_id, ProductVariety.is_available.is_(True))).first()
+            ProductVariety.id == variety_id, ProductVariety.is_available.is_(True), ProductVariety.is_archived.is_(False))).first()
         if not found: raise HTTPException(422, "A selected product or variety is unavailable.")
         product, variety = found
         if variety.stock_quantity is not None and quantity > variety.stock_quantity: raise HTTPException(409, f"Not enough stock is available for {product.name} · {variety.label}.")
@@ -672,9 +765,12 @@ def resubmit_modified_bill(bill_public_id: str, payload: dict, db: Session = Dep
     db.execute(delete(BillItem).where(BillItem.bill_id == bill.id))
     for product, variety, quantity, line_total in verified:
         db.add(BillItem(bill_id=bill.id, product_id=product.id, variety_id=variety.id,
-            product_name=product.name, variety_label=variety.label, unit=variety.unit,
+            product_name=product.name, category_name=item_category_name(db, product), variety_label=variety.label, unit=variety.unit,
             quantity=quantity, unit_price_paise=variety.price_paise, line_total_paise=line_total))
-    bill.revision += 1; bill.status = "PENDING_OWNER_APPROVAL"; bill.subtotal_paise = subtotal; bill.total_paise = subtotal
+    shop = db.get(Shop, bill.shop_id)
+    adjustments = bill_adjustments(subtotal, shop)
+    for field, value in adjustments.items(): setattr(bill, field, value)
+    bill.revision += 1; bill.status = "PENDING_OWNER_APPROVAL"; bill.subtotal_paise = subtotal
     bill.revision_request_key = key
     bill.decision_note = None
     add_shop_notification(db, bill.shop_id, "qr_bill_modified", "Modified QR bill", f"Bill {bill.public_id[:10]} · revision {bill.revision}")
@@ -754,9 +850,10 @@ def choose_bill_payment(bill_public_id: str, payload: dict, db: Session = Depend
         if payload.get("consent") is not True: raise HTTPException(422, "Customer consent is required to create or use an udhar account.")
         if not name or len(name) > 120 or re.fullmatch(r"\+?[1-9]\d{9,14}", phone) is None:
             raise HTTPException(422, "Enter the customer's name and a valid mobile number.")
-        customer = db.scalar(select(ShopCustomer).where(ShopCustomer.shop_id == shop.id, ShopCustomer.phone == phone))
+        phone = normalize_shop_phone(phone)
+        customer = find_shop_customer(db, shop.id, phone)
         if customer:
-            customer.name = name
+            customer.consent_at = datetime.now(timezone.utc)
         else:
             customer = ShopCustomer(shop_id=shop.id, name=name, phone=phone, consent_at=datetime.now(timezone.utc)); db.add(customer); db.flush()
         status = "CREDITED"
@@ -802,6 +899,59 @@ def list_shop_payments(shop_id: int, request: Request, db: Session = Depends(get
     return [payment_dict(p) for p in rows]
 
 
+def normalize_shop_phone(value: str):
+    phone = str(value).strip().replace(" ", "").replace("-", "")
+    if phone.startswith("00"): phone = "+" + phone[2:]
+    if re.fullmatch(r"\+?[1-9]\d{9,14}", phone) is None:
+        raise HTTPException(422, "Enter a valid mobile number with country code.")
+    return phone if phone.startswith("+") else "+" + phone
+
+
+def customer_phones(customer: ShopCustomer):
+    try: previous = json.loads(customer.previous_phones or "[]")
+    except (ValueError, TypeError): previous = []
+    if not isinstance(previous, list): previous = []
+    return {str(p).lstrip("+") for p in [customer.phone, *previous] if p}
+
+
+def find_shop_customer(db: Session, shop_id: int, phone: str):
+    normalized = phone.lstrip("+")
+    customers = db.scalars(select(ShopCustomer).where(ShopCustomer.shop_id == shop_id)).all()
+    return next((c for c in customers if normalized in customer_phones(c)), None)
+
+
+@app.post("/api/shops/{shop_id}/credit-customers")
+def create_shop_customer(shop_id: int, payload: dict, request: Request, db: Session = Depends(get_db)):
+    check_identity_request(request); user = identity_user(request, db); owned_shop(db, user, shop_id)
+    name = " ".join(str(payload.get("name", "")).split())
+    if not name or len(name) > 120: raise HTTPException(422, "Enter a customer name up to 120 characters.")
+    phone = normalize_shop_phone(payload.get("phone", ""))
+    if find_shop_customer(db, shop_id, phone): raise HTTPException(409, "A customer with this number already exists.")
+    customer = ShopCustomer(shop_id=shop_id, name=name, phone=phone, consent_at=None)
+    db.add(customer); db.commit(); db.refresh(customer)
+    return {"id": customer.id, "name": customer.name, "phone": customer.phone}
+
+
+@app.patch("/api/shops/{shop_id}/credit-customers/{customer_id}")
+def update_shop_customer(shop_id: int, customer_id: int, payload: dict, request: Request, db: Session = Depends(get_db)):
+    check_identity_request(request); user = identity_user(request, db); owned_shop(db, user, shop_id)
+    customer = db.scalar(select(ShopCustomer).where(ShopCustomer.id == customer_id, ShopCustomer.shop_id == shop_id))
+    if not customer: raise HTTPException(404, "Customer not found.")
+    if "name" in payload:
+        name = " ".join(str(payload["name"]).split())
+        if not name or len(name) > 120: raise HTTPException(422, "Enter a customer name up to 120 characters.")
+        customer.name = name
+    if "phone" in payload:
+        phone = normalize_shop_phone(payload["phone"])
+        existing = find_shop_customer(db, shop_id, phone)
+        if existing and existing.id != customer.id: raise HTTPException(409, "A customer with this number already exists.")
+        previous = customer_phones(customer) - {phone.lstrip("+")}
+        customer.previous_phones = json.dumps(sorted(previous))
+        customer.phone = phone
+    db.commit()
+    return {"id": customer.id, "name": customer.name, "phone": customer.phone}
+
+
 @app.get("/api/shops/{shop_id}/credit-customers")
 def list_credit_customers(shop_id: int, request: Request, db: Session = Depends(get_db)):
     user = identity_user(request, db); owned_shop(db, user, shop_id)
@@ -834,7 +984,12 @@ def get_credit_customer(shop_id: int, customer_id: int, request: Request, db: Se
             "bill_id": bill.public_id if bill else None,
             "items": [{"product_name": i.product_name, "variety_label": i.variety_label,
                 "quantity": i.quantity, "unit": i.unit, "line_total_paise": i.line_total_paise} for i in items]})
-    purchases = db.scalars(select(Bill).where(Bill.shop_id == shop_id, Bill.customer_phone == customer.phone).order_by(Bill.created_at.desc()).limit(200)).all()
+    phones = customer_phones(customer)
+    linked_bills = select(PaymentTransaction.bill_id).where(PaymentTransaction.customer_id == customer.id,
+        PaymentTransaction.shop_id == shop_id, PaymentTransaction.bill_id.is_not(None))
+    purchases = db.scalars(select(Bill).where(Bill.shop_id == shop_id, or_(
+        Bill.customer_phone.in_([*phones, *["+" + p for p in phones]]), Bill.id.in_(linked_bills)))
+        .order_by(Bill.created_at.desc()).limit(200)).all()
     purchase_history = []
     for bill in purchases:
         items = db.scalars(select(BillItem).where(BillItem.bill_id == bill.id)).all()
@@ -876,10 +1031,12 @@ def shop_analytics(shop_id: int, request: Request, db: Session = Depends(get_db)
     user = identity_user(request, db); owned_shop(db, user, shop_id)
     today = owner_today(); start = datetime.combine(today, datetime.min.time(), tzinfo=ZoneInfo("Asia/Kolkata"))
     tomorrow = start + timedelta(days=1)
-    bills = db.scalars(select(Bill).where(Bill.shop_id == shop_id, Bill.created_at >= start, Bill.created_at < tomorrow)).all()
+    bills = db.scalars(select(Bill).where(Bill.shop_id == shop_id, Bill.created_at >= start.astimezone(timezone.utc),
+        Bill.created_at < tomorrow.astimezone(timezone.utc))).all()
     bill_sales = sum(b.total_paise for b in bills if b.status in {"APPROVED", "PAID", "PARTIALLY_PAID"})
     today_payments = db.scalars(select(PaymentTransaction).where(PaymentTransaction.shop_id == shop_id,
-        PaymentTransaction.created_at >= start, PaymentTransaction.created_at < tomorrow)).all()
+        PaymentTransaction.created_at >= start.astimezone(timezone.utc),
+        PaymentTransaction.created_at < tomorrow.astimezone(timezone.utc))).all()
     verified_upi = sum(p.amount_paise for p in today_payments if p.method == "UPI" and p.status == "PAID")
     pending_upi = sum(p.amount_paise for p in today_payments if p.method == "UPI" and p.status == "PENDING_VERIFICATION")
     cash_received = sum((p.received_paise or 0) for p in today_payments if p.method == "CASH" and p.status in {"PAID", "PARTIALLY_PAID"})
@@ -896,7 +1053,8 @@ def shop_analytics(shop_id: int, request: Request, db: Session = Depends(get_db)
         day = today - timedelta(days=offset)
         day_start = datetime.combine(day, datetime.min.time(), tzinfo=ZoneInfo("Asia/Kolkata")); day_end = day_start + timedelta(days=1)
         amount = db.scalar(select(func.coalesce(func.sum(Bill.total_paise), 0)).where(Bill.shop_id == shop_id,
-            Bill.status.in_(["APPROVED", "PAID", "PARTIALLY_PAID"]), Bill.created_at >= day_start, Bill.created_at < day_end)) or 0
+            Bill.status.in_(["APPROVED", "PAID", "PARTIALLY_PAID"]), Bill.created_at >= day_start.astimezone(timezone.utc),
+            Bill.created_at < day_end.astimezone(timezone.utc))) or 0
         weekly.append({"date": day.isoformat(), "sales_paise": int(amount)})
     month_start = today.replace(day=1)
     next_month = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
@@ -905,11 +1063,20 @@ def shop_analytics(shop_id: int, request: Request, db: Session = Depends(get_db)
         day = month_start + timedelta(days=offset)
         day_start = datetime.combine(day, datetime.min.time(), tzinfo=ZoneInfo("Asia/Kolkata")); day_end = day_start + timedelta(days=1)
         amount = db.scalar(select(func.coalesce(func.sum(Bill.total_paise), 0)).where(Bill.shop_id == shop_id,
-            Bill.status.in_(["APPROVED", "PAID", "PARTIALLY_PAID"]), Bill.created_at >= day_start, Bill.created_at < day_end)) or 0
+            Bill.status.in_(["APPROVED", "PAID", "PARTIALLY_PAID"]), Bill.created_at >= day_start.astimezone(timezone.utc),
+            Bill.created_at < day_end.astimezone(timezone.utc))) or 0
         monthly.append({"date": day.isoformat(), "sales_paise": int(amount)})
     payment_distribution = {}
     for method in ("UPI", "CASH", "UDHAR"):
-        payment_distribution[method] = sum(p.amount_paise for p in today_payments if p.method == method and p.status in {"PAID", "PARTIALLY_PAID", "CREDITED"})
+        payment_distribution[method] = sum(
+            min(p.amount_paise, max(0, (p.received_paise or 0) - (p.change_paise or 0)))
+            if p.status == "PARTIALLY_PAID" else p.amount_paise
+            for p in today_payments if p.method == method and p.status in {"PAID", "PARTIALLY_PAID", "CREDITED"})
+    hourly = [{"hour": hour, "sales_paise": 0} for hour in range(24)]
+    for bill in bills:
+        if bill.status not in {"APPROVED", "PAID", "PARTIALLY_PAID"}: continue
+        stamp = bill.created_at if bill.created_at.tzinfo else bill.created_at.replace(tzinfo=timezone.utc)
+        hourly[stamp.astimezone(ZoneInfo("Asia/Kolkata")).hour]["sales_paise"] += bill.total_paise
     return {"date": today.isoformat(), "sales_paise": bill_sales,
         "transactions_today": len(bills), "verified_upi_paise": verified_upi,
         "pending_upi_paise": pending_upi, "cash_received_paise": cash_received,
@@ -917,8 +1084,42 @@ def shop_analytics(shop_id: int, request: Request, db: Session = Depends(get_db)
         "udhar_generated_paise": today_credit, "credit_repayments_paise": today_repayments,
         "outstanding_credit_paise": outstanding, "pending_approvals": db.scalar(select(func.count(Bill.id)).where(Bill.shop_id == shop_id, Bill.status == "PENDING_OWNER_APPROVAL")) or 0,
         "pending_payment_verification": db.scalar(select(func.count(PaymentTransaction.id)).where(PaymentTransaction.shop_id == shop_id, PaymentTransaction.status.in_(["PENDING_VERIFICATION", "PENDING_OWNER_CONFIRMATION"]))) or 0,
-        "weekly_sales": weekly, "monthly_sales": monthly, "payment_distribution": payment_distribution,
+        "hourly_sales": hourly, "weekly_sales": weekly, "monthly_sales": monthly, "payment_distribution": payment_distribution,
         "best_sellers": [{"name": row.product_name, "quantity": row.qty, "sales_paise": row.sales} for row in best_rows]}
+
+
+@app.get("/api/shops/{shop_id}/analytics/breakdown")
+def shop_sales_breakdown(shop_id: int, request: Request, start: date | None = None, end: date | None = None, db: Session = Depends(get_db)):
+    user = identity_user(request, db); owned_shop(db, user, shop_id)
+    end = end or owner_today()
+    start = start or end.replace(day=1)
+    if start > end or (end - start).days > 365 or end == date.max:
+        raise HTTPException(422, "Choose a date range of up to 366 days.")
+    zone = ZoneInfo("Asia/Kolkata")
+    lower = datetime.combine(start, datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+    upper = datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
+    filters = (Bill.shop_id == shop_id, Bill.status.in_(["APPROVED", "PAID", "PARTIALLY_PAID"]),
+        Bill.created_at >= lower, Bill.created_at < upper)
+    bills = db.scalars(select(Bill).where(*filters)).all()
+    months = {}
+    for bill in bills:
+        stamp = bill.created_at
+        if stamp.tzinfo is None: stamp = stamp.replace(tzinfo=timezone.utc)
+        month = stamp.astimezone(zone).strftime("%Y-%m")
+        row = months.setdefault(month, {"month": month, "bills": 0, "subtotal_paise": 0,
+            "discount_paise": 0, "tax_paise": 0, "total_paise": 0})
+        row["bills"] += 1
+        for field in ("subtotal_paise", "discount_paise", "tax_paise", "total_paise"):
+            row[field] += getattr(bill, field)
+    category_rows = db.execute(select(BillItem.category_name, func.sum(BillItem.quantity).label("quantity"),
+        func.sum(BillItem.line_total_paise).label("sales")).join(Bill, Bill.id == BillItem.bill_id)
+        .where(*filters).group_by(BillItem.category_name).order_by(func.sum(BillItem.line_total_paise).desc())).all()
+    fields = ("subtotal_paise", "discount_paise", "tax_paise", "total_paise")
+    return {"start": start.isoformat(), "end": end.isoformat(), "bills": len(bills),
+        **{field: sum(getattr(bill, field) for bill in bills) for field in fields},
+        "months": [months[key] for key in sorted(months)],
+        "categories": [{"name": row.category_name or "Uncategorized or older bills",
+            "quantity": int(row.quantity), "gross_paise": int(row.sales)} for row in category_rows]}
 
 
 @app.post("/api/shops/{shop_id}/payments/{payment_id}/decision")

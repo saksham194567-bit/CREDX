@@ -16,6 +16,7 @@ This value is public frontend configuration, not a secret. Never put backend cre
 
 Configure these on the backend host:
 
+- `ENVIRONMENT=production` so the API refuses to start without production cookie and origin settings.
 - `FRONTEND_ORIGIN` — the exact deployed Netlify site origin, such as `https://your-site.netlify.app`.
 - `COOKIE_SECURE=true`
 - `COOKIE_SAMESITE=none` because the Netlify frontend and API usually have different origins.
@@ -35,5 +36,7 @@ Install `backend/requirements.txt`, then run `python -m alembic upgrade head` fr
 4. Approve a bill and confirm the customer can choose payment; UPI remains unverified until the owner or a configured gateway verifies it.
 5. Upload an image, restart/redeploy the backend, and confirm it remains available.
 6. Confirm the API sets `HttpOnly`, `Secure`, `SameSite=None` identity cookies and that the browser accepts them over HTTPS.
+7. Confirm the production health endpoint, signup/login/logout, owner isolation, tax/discount totals, variety archival, and customer ledger work from real browser sessions.
+8. Restore a database backup into a separate staging database and verify shop, bill, payment and customer rows before upgrading an existing production database.
 
 Netlify can publish the frontend independently, but QR billing is not functional until the API origin, persistent database, CORS, cookies, migrations, and image storage are configured on the backend host. A Netlify deploy by itself only publishes the static frontend.

@@ -1,6 +1,17 @@
-# CREDX — Personal Khata
+# CREDX — Digital Khata and QR Shop Billing
 
-An installable phone-first Khata for keeping customer, lending, and repayment records on the device.
+CREDX combines a private phone-first Khata with account-backed shop management, QR catalog browsing, owner-approved bills, payment review, and customer credit ledgers.
+
+## QR shop billing
+
+- Register a cloud identity, create a shop, and share or print its unique shop QR.
+- Manage products, categories, varieties, prices, stock, product images, and shop logo.
+- Set shop-level discount and tax percentages. Each bill stores its price, category, discount, and tax snapshots.
+- Review customer bills, approve or request changes, and review UPI or cash payments.
+- Manage customer records and credit ledgers, record partial repayments, and view daily, weekly, monthly, and category sales.
+- UPI remains pending until the owner verifies receipt. No payment processor is connected.
+
+See [the Netlify and backend deployment guide](docs/NETLIFY-DEPLOY.md) before publishing. The app needs a separate persistent FastAPI backend for cloud and QR billing.
 
 ## Phone use
 

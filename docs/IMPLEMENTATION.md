@@ -35,3 +35,7 @@ The backend now uses Alembic for schema rollout. From the `backend` directory, i
 - “Active” means a user has contacted the service in the past 5 minutes. The status can only update while the app is open and online.
 - The `user_accounts` table is additive. It does not migrate, upload, or delete phone ledger data or existing customer/transaction tables.
 - The separate admin portal is built at `/admin.html`. It is not linked from the customer-facing menu, and the backend only returns the user list to an authenticated account with the admin role.
+- The shop workspace supports product and category management, variety additions and archival, price and stock updates, shop logos, tax and discount percentages, QR billing, payment review, customer records, credit history and date-range/month/category sales reports.
+- Customer product prices come from the server. Bill records preserve item names, category, prices, tax rate, discount rate and calculated adjustment values. Removed catalog varieties are archived so past bill references remain valid.
+- Shop notification delivery currently polls the API every 15 seconds while the owner workspace is open. Transaction and notification records are persisted independently of browser delivery. WebSocket and push delivery are not implemented.
+- UPI payments remain pending until owner verification. No payment processor or webhook is configured. Do not use the UPI flow as automated payment confirmation.

@@ -4,9 +4,9 @@ Updated: 2026-12-16
 
 ## Checks run
 
-- Backend: `python -m pytest tests -q` — **15 passed**.
+- Backend: `python -m pytest tests -q` — **19 passed**.
 - Frontend: `npm run build` — TypeScript check and Vite production build passed.
-- Database: `python -m alembic upgrade head` — revisions 0001 through 0007 applied to in-memory SQLite.
+- Database: `python -m alembic upgrade head` — revisions 0001 through 0009 applied to SQLite during migration coverage.
 
 ## Covered behaviors
 
@@ -28,6 +28,9 @@ Updated: 2026-12-16
 - Customer credit profile purchase history linked by normalized phone number; malformed optional phones are rejected.
 - HTTP API journey from account registration through shop creation, catalog, approval, cash confirmation, and analytics.
 - Shop analytics calculations for approval counts, pending UPI, and credit outstanding.
+- New-catalog migration preserves existing shop, bill, and customer rows while adding adjustment and directory fields.
+- Tax and discount calculation uses paise rounding, applies discount before tax, and enforces the supported total limit.
+- Customer-directory phone normalization and retained prior phone matching.
 
 ## Issues found and fixed
 
@@ -46,8 +49,11 @@ Updated: 2026-12-16
 - Production must set a strong `SESSION_SECRET`, `COOKIE_SECURE=true`, exact `FRONTEND_ORIGIN`, and appropriate cross-site cookie settings when frontend and backend are on separate sites. Deploy behind HTTPS.
 - Image malware scanning, managed encryption-at-rest keys, MFA, and full data-retention automation are not implemented.
 - Inventory reservations are applied at approval, not while a bill is pending; owners may need to reject a bill if stock changes before approval.
-- Product variety removal, shop logo management, taxes/discounts, and advanced monthly/category analytics remain incomplete.
+- Product and variety editing, variety archival, logo upload/removal, configurable bill tax/discount, and monthly/category sales reports are implemented. Item-level historical amounts, rates, and category names are snapshotted.
+- Dashboard notifications still poll while the workspace is open. WebSockets and push delivery are not implemented.
+- No payment gateway is configured. UPI remains pending until manual merchant-side owner verification; no screenshot is treated as success.
+- Production deployment still requires user-owned GitHub, Netlify, and backend-host access, production credentials, persistent database/image storage, and live cookie/CORS verification.
 
 ## Scope statement
 
-These checks show that the covered code paths pass; they do not establish that the full CredX 2.0 brief is complete or production-ready.
+The 2.0 product paths covered by the backend suite and frontend production build are implemented. The application has not been deployed to production. Staging verification of real browsers, provider storage, cookies, and backups is still required before handling live customer bills.

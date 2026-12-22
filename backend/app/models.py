@@ -129,6 +129,8 @@ class Shop(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     qr_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     upi_id: Mapped[str | None] = mapped_column(String(120))
+    tax_bps: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    discount_bps: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc, nullable=False)
 
@@ -164,6 +166,7 @@ class ProductVariety(Base):
     price_paise: Mapped[int] = mapped_column(Integer, nullable=False)
     stock_quantity: Mapped[int | None] = mapped_column(Integer)
     is_available: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_archived: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
 
 
 class Bill(Base):
@@ -180,6 +183,10 @@ class Bill(Base):
     customer_phone: Mapped[str | None] = mapped_column(String(16))
     subtotal_paise: Mapped[int] = mapped_column(Integer, nullable=False)
     total_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    discount_bps: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    tax_bps: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    discount_paise: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    tax_paise: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     decision_note: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc, nullable=False)
@@ -192,6 +199,7 @@ class BillItem(Base):
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="RESTRICT"), nullable=False)
     variety_id: Mapped[int] = mapped_column(ForeignKey("product_varieties.id", ondelete="RESTRICT"), nullable=False)
     product_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    category_name: Mapped[str | None] = mapped_column(String(80))
     variety_label: Mapped[str] = mapped_column(String(80), nullable=False)
     unit: Mapped[str] = mapped_column(String(24), nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -206,7 +214,8 @@ class ShopCustomer(Base):
     shop_id: Mapped[int] = mapped_column(ForeignKey("shops.id", ondelete="RESTRICT"), nullable=False)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     phone: Mapped[str] = mapped_column(String(16), nullable=False)
-    consent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    previous_phones: Mapped[str] = mapped_column(Text, default="[]", server_default="[]", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
 
 
