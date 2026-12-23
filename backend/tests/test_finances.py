@@ -401,6 +401,10 @@ def test_http_owner_to_customer_cash_journey(db, monkeypatch):
             assert bill.json()["discount_paise"] == 1440
             assert bill.json()["tax_paise"] == 2333
             assert bill.json()["total_paise"] == 15293
+            approval_alerts = client.get("/api/shops/pending-approvals")
+            assert approval_alerts.status_code == 200
+            assert len(approval_alerts.json()) == 1
+            assert approval_alerts.json()[0]["bill_id"] == bill.json()["bill_id"]
             owner_bills = client.get(f"/api/shops/{shop_data['id']}/bills")
             bill_record = next(item for item in owner_bills.json() if item["bill_id"] == bill.json()["bill_id"])
             approval = client.post(f"/api/shops/{shop_data['id']}/bills/{bill_record['id']}/decision", headers=headers, json={"decision":"approve"})

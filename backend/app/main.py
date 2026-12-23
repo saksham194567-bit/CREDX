@@ -346,6 +346,18 @@ def list_shops(request: Request, db: Session = Depends(get_db)):
     return [shop_payload(s) for s in db.scalars(select(Shop).where(Shop.owner_user_id == user.id).order_by(Shop.id)).all()]
 
 
+@app.get("/api/shops/pending-approvals")
+def pending_shop_approvals(request: Request, db: Session = Depends(get_db)):
+    user = identity_user(request, db)
+    rows = db.execute(select(Bill, Shop.name).join(Shop, Shop.id == Bill.shop_id).where(
+        Shop.owner_user_id == user.id, Bill.status == "PENDING_OWNER_APPROVAL")
+        .order_by(Bill.created_at.desc()).limit(50)).all()
+    return [{"id": bill.id, "shop_id": bill.shop_id, "shop_name": shop_name,
+        "bill_id": bill.public_id, "revision": bill.revision, "customer_name": bill.customer_name,
+        "total_paise": bill.total_paise, "created_at": bill.created_at}
+        for bill, shop_name in rows]
+
+
 @app.post("/api/shops")
 def create_shop(payload: dict, request: Request, db: Session = Depends(get_db)):
     check_identity_request(request); user = identity_user(request, db)

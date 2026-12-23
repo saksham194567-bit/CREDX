@@ -6,7 +6,7 @@ import { BillingSettings, SalesBreakdown, DashboardDetails } from './ShopBilling
 
 const price = (paise: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' }).format(paise / 100);
 
-export default function ShopWorkspace({ notify }: { notify: (s: string) => void }) {
+export default function ShopWorkspace({ notify, reviewShopId }: { notify: (s: string) => void; reviewShopId?: number | null }) {
   const [shops, setShops] = useState<any[]>([]); const [shopId, setShopId] = useState<number | null>(null);
   const [products, setProducts] = useState<any[]>([]); const [bills, setBills] = useState<any[]>([]);
   const [payments, setPayments] = useState<any[]>([]); const [creditCustomers, setCreditCustomers] = useState<any[]>([]);
@@ -27,6 +27,7 @@ export default function ShopWorkspace({ notify }: { notify: (s: string) => void 
   async function loadShops() { const rows = await identityApi('/api/shops'); setShops(rows); if (!shopId && rows.length) setShopId(rows[0].id); }
   async function loadShop(id: number) { const [p,b,pay,c,cats,a,n] = await Promise.all([identityApi(`/api/shops/${id}/products`), identityApi(`/api/shops/${id}/bills`),identityApi(`/api/shops/${id}/payments`),identityApi(`/api/shops/${id}/credit-customers`),identityApi(`/api/shops/${id}/categories`),identityApi(`/api/shops/${id}/analytics`),identityApi(`/api/shops/${id}/notifications`)]);const pending=new Set<number>(b.filter((x:any)=>x.status==='PENDING_OWNER_APPROVAL').map((x:any)=>x.id));if(seenBills.current&&[...pending].some(id=>!seenBills.current!.has(id)))notify('New customer bill is awaiting review');seenBills.current=pending;const noticeIds=new Set<number>(n.filter((x:any)=>!x.is_read).map((x:any)=>x.id));if(seenNotices.current&&[...noticeIds].some(id=>!seenNotices.current!.has(id)))notify('New shop activity received');seenNotices.current=noticeIds;setProducts(p); setBills(b);setPayments(pay);setCreditCustomers(c);setCategories(cats);setAnalytics(a);setShopNotifications(n);if(selectedCredit){const details=await identityApi(`/api/shops/${id}/credit-customers/${selectedCredit.id}`).catch(()=>null);if(details)setSelectedCredit(details)} }
   useEffect(() => { if (cloudIdentityEnabled) loadShops().catch(e => setError(e.message)); }, []);
+  useEffect(() => { if (reviewShopId && shops.some(s => s.id === reviewShopId)) setShopId(reviewShopId); }, [reviewShopId, shops]);
   useEffect(() => { if (shopId) loadShop(shopId).catch(e => setError(e.message)); }, [shopId]);
   useEffect(() => { if(current){setShopAddress(current.address||'');setUpiId(current.upi_id||'')} },[current?.id]);
   useEffect(() => { if (!shopId) return; const timer=window.setInterval(()=>loadShop(shopId).catch(e=>setError(e.message)),15000);return()=>window.clearInterval(timer); },[shopId]);
