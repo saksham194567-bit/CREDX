@@ -193,6 +193,19 @@ def health(): return {"status": "ok"}
 def owner_today(): return datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
 
+def identity_account_dict(user: UserAccount):
+    return {"authenticated": True, "id": user.id, "username": user.username,
+        "display_name": user.display_name, "email": user.email, "role": user.role}
+
+
+def clean_account_email(value):
+    email = str(value or "").strip().lower()
+    if not email: return None
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise HTTPException(422, "Enter a valid email address.")
+    return email
+
+
 @app.get("/api/auth/status")
 def auth_status(request: Request):
     try: owner_required(request); return {"authenticated": True, "owner_name": os.getenv("OWNER_NAME", "Owner")}
@@ -219,6 +232,7 @@ def identity_register(payload: dict, request: Request, response: Response, db: S
     check_identity_request(request)
     username = str(payload.get("username", "")).strip().lower()
     display_name = " ".join(str(payload.get("display_name", "")).split())
+    email = clean_account_email(payload.get("email"))
     password = str(payload.get("password", ""))
     if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{2,47}", username):
         raise HTTPException(422, "Username must be 3–48 letters, numbers, dots, dashes, or underscores.")
@@ -227,13 +241,15 @@ def identity_register(payload: dict, request: Request, response: Response, db: S
     if username == os.getenv("ADMIN_USERNAME", "").strip().lower(): raise HTTPException(409, "That username is reserved.")
     if db.scalar(select(UserAccount.id).where(UserAccount.username == username)):
         raise HTTPException(409, "That username is already in use.")
-    user = UserAccount(username=username, display_name=display_name, password_hash=password_hash(password), role="user", last_seen_at=datetime.now(timezone.utc))
+    if email and db.scalar(select(UserAccount.id).where(UserAccount.email == email)):
+        raise HTTPException(409, "That email address is already linked to an account.")
+    user = UserAccount(username=username, display_name=display_name, email=email, password_hash=password_hash(password), role="user", last_seen_at=datetime.now(timezone.utc))
     db.add(user)
     try: db.commit()
     except IntegrityError:
         db.rollback(); raise HTTPException(409, "That username is already in use.")
     db.refresh(user); set_identity_cookie(response, user, db)
-    return {"authenticated": True, "id": user.id, "username": user.username, "display_name": user.display_name, "role": user.role}
+    return identity_account_dict(user)
 
 
 @app.post("/api/identity/login")
@@ -259,16 +275,33 @@ def identity_login(payload: dict, request: Request, response: Response, db: Sess
             raise HTTPException(401, "Username or password did not match, or the account is disabled.")
     if not user.is_active: raise HTTPException(401, "This account is disabled.")
     user.last_seen_at = datetime.now(timezone.utc); db.commit(); set_identity_cookie(response, user, db)
-    return {"authenticated": True, "id": user.id, "username": user.username, "display_name": user.display_name, "role": user.role}
+    return identity_account_dict(user)
 
 
 @app.get("/api/identity/status")
 def identity_status(request: Request, db: Session = Depends(get_db)):
     try:
         user = identity_user(request, db)
-        return {"authenticated": True, "id": user.id, "username": user.username, "display_name": user.display_name, "role": user.role}
+        return identity_account_dict(user)
     except HTTPException:
         return {"authenticated": False}
+
+
+@app.patch("/api/identity/profile")
+def identity_update_profile(payload: dict, request: Request, db: Session = Depends(get_db)):
+    check_identity_request(request)
+    user = identity_user(request, db)
+    display_name = " ".join(str(payload.get("display_name", user.display_name)).split())
+    email = clean_account_email(payload.get("email", user.email))
+    if not display_name or len(display_name) > 100:
+        raise HTTPException(422, "Enter a name up to 100 characters.")
+    if email and db.scalar(select(UserAccount.id).where(UserAccount.email == email, UserAccount.id != user.id)):
+        raise HTTPException(409, "That email address is already linked to an account.")
+    user.display_name = display_name
+    user.email = email
+    db.commit()
+    db.refresh(user)
+    return identity_account_dict(user)
 
 
 @app.post("/api/identity/heartbeat")

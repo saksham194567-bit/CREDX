@@ -371,8 +371,19 @@ def test_http_owner_to_customer_cash_journey(db, monkeypatch):
     try:
         with TestClient(main.app) as client:
             registered = client.post("/api/identity/register", headers=headers, json={
-                "username":"journey-owner", "display_name":"Journey Owner", "password":"a-strong-test-password"})
+                "username":"journey-owner", "display_name":"Journey Owner", "email":"owner@example.com", "password":"a-strong-test-password"})
             assert registered.status_code == 200
+            assert registered.json()["email"] == "owner@example.com"
+            profile = client.patch("/api/identity/profile", headers=headers, json={
+                "display_name":"Journey Shop Owner", "email":"shop-owner@example.com"})
+            assert profile.status_code == 200
+            assert profile.json()["display_name"] == "Journey Shop Owner"
+            client.post("/api/identity/logout", headers=headers)
+            assert client.get("/api/identity/status", headers=headers).json() == {"authenticated": False}
+            logged_in = client.post("/api/identity/login", headers=headers, json={
+                "username":"journey-owner", "password":"a-strong-test-password"})
+            assert logged_in.status_code == 200
+            assert logged_in.json()["email"] == "shop-owner@example.com"
             shop = client.post("/api/shops", headers=headers, json={"name":"Journey Shop", "upi_id":"journey@upi"})
             assert shop.status_code == 200
             shop_data = shop.json()
